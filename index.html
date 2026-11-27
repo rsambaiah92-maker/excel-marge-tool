@@ -531,6 +531,258 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
         }
     }
 
+    // Detect if text looks like a report title or corporate metadata header
+    function isReportTitleText(str) {
+        if (!str || typeof str !== 'string') return false;
+        const s = str.toUpperCase();
+        const titleKeywords = [
+            'COMPANY', 'LIMITED', 'ENERGY BILLING SYSTEM', 'REPORT ON', 'REPORT FOR',
+            'CONSUMER MASTER', 'ASSISTANT ACCOUNTS OFFICER', 'SPOT BILLING MACHINE',
+            'BILL EXCEPTIONS', 'PAGE :', 'GENERATED ON', 'GOVERNMENT OF', 'SALARIES 08/',
+            'OPERATION CIRCLE', 'DIVISION :', 'DISTRIBUTION COMPANY', 'MONTHLY REVENUE'
+        ];
+        for (const kw of titleKeywords) {
+            if (s.includes(kw)) return true;
+        }
+        return str.length > 50 && (str.includes('\n') || str.includes(' - '));
+    }
+
+    // Extract main data table from HTML file, stripping captions and outer layout wrappers
+    function extractMainHtmlTable(htmlString) {
+        try {
+            if (typeof DOMParser !== 'undefined') {
+                const parser = new DOMParser();
+                const doc = parser.parseFromString(htmlString, 'text/html');
+                const tables = Array.from(doc.querySelectorAll('table'));
+                if (tables.length > 0) {
+                    tables.sort((a, b) => b.querySelectorAll('tr').length - a.querySelectorAll('tr').length);
+                    const mainTable = tables[0];
+                    mainTable.querySelectorAll('caption').forEach(cap => cap.remove());
+                    return mainTable.outerHTML;
+                }
+            }
+        } catch (e) {
+            console.warn('HTML table extraction fallback:', e);
+        }
+        return htmlString.replace(/<caption[\s\S]*?<\/caption>/gi, '');
+    }
+
+    // Populate values across cells merged via sheet['!merges']
+    function resolveGridWithMerges(sheet, rawRows) {
+        const grid = rawRows.map(r => r ? [...r] : []);
+        const merges = sheet['!merges'] || [];
+        for (const m of merges) {
+            const topVal = (rawRows[m.s.r] && rawRows[m.s.r][m.s.c] !== undefined) ? rawRows[m.s.r][m.s.c] : '';
+            if (topVal === '' || topVal === null || topVal === undefined) continue;
+            for (let r = m.s.r; r <= m.e.r; r++) {
+                if (!grid[r]) grid[r] = [];
+                for (let c = m.s.c; c <= m.e.c; c++) {
+                    grid[r][c] = topVal;
+                }
+            }
+        }
+        return grid;
+    }
+
+    // Automatically detect where the actual table header starts, handles multi-level headers,
+    // skips title/metadata rows, and identifies firstDataRow.
+    function detectTableHeadersAndData(sheet, rawRows) {
+        if (!rawRows || rawRows.length === 0) return null;
+        const grid = resolveGridWithMerges(sheet, rawRows);
+
+        let maxColsOverall = 0;
+        const scanLimit = Math.min(rawRows.length, 40);
+
+        for (let r = 0; r < scanLimit; r++) {
+            const row = rawRows[r] || [];
+            const filled = row.filter(c => c !== '' && c !== null && c !== undefined).length;
+            if (filled > maxColsOverall) maxColsOverall = filled;
+        }
+        if (maxColsOverall < 1) return null;
+
+        // 1. Score candidate rows to locate the primary (bottom-most / leaf) header row
+        let bestHeaderRow = 0;
+        let maxScore = -9999;
+
+        for (let r = 0; r < scanLimit; r++) {
+            const row = rawRows[r] || [];
+            const filled = row.filter(c => c !== '' && c !== null && c !== undefined);
+            if (filled.length < 1) continue;
+
+            let strCount = 0;
+            let numCount = 0;
+            let titleCellCount = 0;
+
+            for (const c of filled) {
+                if (c instanceof Date) {
+                    numCount += 2;
+                } else if (typeof c === 'number') {
+                    numCount++;
+                } else if (typeof c === 'string') {
+                    const trimmed = c.trim();
+                    if (/^-?(?:\d+(?:\.\d+)?|\.\d+)$/.test(trimmed)) {
+                        numCount++;
+                    } else {
+                        strCount++;
+                        if (isReportTitleText(trimmed)) titleCellCount++;
+                    }
+                }
+            }
+
+            // Severe penalty for title/company rows with few columns
+            if (titleCellCount > 0 && filled.length <= Math.max(3, maxColsOverall * 0.4)) continue;
+
+            const strRatio = strCount / filled.length;
+            if (strRatio < 0.6 && filled.length > 2) continue;
+
+            let score = (strCount * 4) - (numCount * 6);
+            score += (filled.length / maxColsOverall) * 15;
+
+            // Check following rows (data rows following header should contain numbers/dates/records)
+            const nextRow1 = rawRows[r + 1];
+            if (nextRow1) {
+                const next1Filled = nextRow1.filter(c => c !== '' && c !== null && c !== undefined);
+                let next1Data = 0;
+                for (const c of next1Filled) {
+                    if (c instanceof Date || typeof c === 'number' || (typeof c === 'string' && /^-?(?:\d+(?:\.\d+)?|\.\d+)$/.test(c.trim()))) {
+                        next1Data++;
+                    }
+                }
+                if (next1Data > 0) score += 25 + next1Data * 2;
+                if (next1Filled.length >= maxColsOverall * 0.4) score += 10;
+            }
+
+            const nextRow2 = rawRows[r + 2];
+            if (nextRow2) {
+                const next2Filled = nextRow2.filter(c => c !== '' && c !== null && c !== undefined);
+                let next2Data = 0;
+                for (const c of next2Filled) {
+                    if (c instanceof Date || typeof c === 'number' || (typeof c === 'string' && /^-?(?:\d+(?:\.\d+)?|\.\d+)$/.test(c.trim()))) {
+                        next2Data++;
+                    }
+                }
+                if (next2Data > 0) score += 10;
+            }
+
+            if (score > maxScore) {
+                maxScore = score;
+                bestHeaderRow = r;
+            }
+        }
+
+        const headerEndRow = bestHeaderRow;
+        let headerStartRow = bestHeaderRow;
+
+        // 2. Check for multi-level header row(s) directly above bestHeaderRow
+        for (let r = bestHeaderRow - 1; r >= 0 && r >= bestHeaderRow - 2; r--) {
+            const row = rawRows[r] || [];
+            const filled = row.filter(c => c !== '' && c !== null && c !== undefined);
+            if (filled.length < 2) break;
+
+            let numCount = 0;
+            let strCount = 0;
+            let hasTitle = false;
+
+            for (const c of filled) {
+                if (typeof c === 'number' || c instanceof Date) numCount++;
+                else if (typeof c === 'string') {
+                    const tr = c.trim();
+                    if (/^-?(?:\d+(?:\.\d+)?|\.\d+)$/.test(tr)) numCount++;
+                    else {
+                        strCount++;
+                        if (isReportTitleText(tr)) hasTitle = true;
+                    }
+                }
+            }
+
+            if (hasTitle && filled.length <= 3) break;
+            if (strCount >= 2 && numCount <= 1) {
+                headerStartRow = r;
+            } else {
+                break;
+            }
+        }
+
+        // 3. Propagate grouped header text horizontally across empty cells in multi-level headers
+        for (let r = headerStartRow; r < headerEndRow; r++) {
+            let currentGroup = '';
+            for (let c = 0; c < maxColsOverall; c++) {
+                const val = grid[r] && grid[r][c] !== undefined ? String(grid[r][c]).trim() : '';
+                if (val !== '' && !/^-?(?:\d+(?:\.\d+)?|\.\d+)$/.test(val) && !isReportTitleText(val)) {
+                    // Ensure it is not a parameter label (e.g. adjacent to a number in row r)
+                    const isParamLabel = rawRows[r] && (
+                        (rawRows[r][c + 1] !== undefined && rawRows[r][c + 1] !== '' && typeof rawRows[r][c + 1] === 'number') ||
+                        (rawRows[r][c - 1] !== undefined && rawRows[r][c - 1] !== '' && typeof rawRows[r][c - 1] === 'number')
+                    );
+                    if (!isParamLabel) {
+                        currentGroup = val;
+                    } else {
+                        currentGroup = '';
+                    }
+                } else if (val === '' && currentGroup !== '') {
+                    const botVal = grid[headerEndRow] && grid[headerEndRow][c] !== undefined ? String(grid[headerEndRow][c]).trim() : '';
+                    if (botVal !== '') {
+                        grid[r][c] = currentGroup;
+                    }
+                }
+            }
+        }
+
+        // 4. Build final clean, unique combined headers
+        const merges = sheet['!merges'] || [];
+        const headers = [];
+        const seenHeaders = {};
+
+        for (let c = 0; c < maxColsOverall; c++) {
+            const parts = [];
+            let prevPart = '';
+            for (let r = headerStartRow; r <= headerEndRow; r++) {
+                const val = grid[r] && grid[r][c] !== undefined ? String(grid[r][c]).trim() : '';
+                if (!val) continue;
+
+                if (r < headerEndRow) {
+                    // Exclude pure numbers from upper header rows
+                    if (/^-?(?:\d+(?:\.\d+)?|\.\d+)$/.test(val)) continue;
+                    // Exclude report title phrases
+                    if (isReportTitleText(val)) continue;
+
+                    // Ensure it is not a parameter label
+                    const isParamLabel = rawRows[r] && (
+                        (rawRows[r][c + 1] !== undefined && rawRows[r][c + 1] !== '' && typeof rawRows[r][c + 1] === 'number') ||
+                        (rawRows[r][c - 1] !== undefined && rawRows[r][c - 1] !== '' && typeof rawRows[r][c - 1] === 'number')
+                    );
+                    if (isParamLabel) continue;
+                }
+
+                const clean = val.replace(/<[^>]+>/g, ' ').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+                if (clean && clean !== prevPart && !parts.includes(clean)) {
+                    parts.push(clean);
+                    prevPart = clean;
+                }
+            }
+
+            let h = parts.join(' - ');
+            if (!h) h = `Column_${c + 1}`;
+
+            if (seenHeaders[h]) {
+                seenHeaders[h]++;
+                h = `${h}_${seenHeaders[h]}`;
+            } else {
+                seenHeaders[h] = 1;
+            }
+            headers.push(h);
+        }
+
+        const firstDataRow = headerEndRow + 1;
+        return {
+            headerStartRow,
+            headerEndRow,
+            firstDataRow,
+            headers,
+            maxCols: maxColsOverall
+        };
+    }
+
     function readExcelFile(file) {
         return new Promise((resolve, reject) => {
             const reader = new FileReader();
@@ -546,13 +798,18 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
                     }
                     const isHtml = /<\s*(?:!doctype|html|table|form|caption|tr|thead)/i.test(headerChunk);
 
-                    // For HTML files, NEVER use cellDates:true because SheetJS will misidentify SCNO strings
-                    // like "04122-00001" (as YYYY-MM) and meter capacities like "5-30" as Dates,
-                    // and will shift actual dates by -1 day due to timezone differences.
-                    // For binary XLSX/XLS, cellDates:true converts Excel date serial numbers to Date objects.
+                    let readData = data;
+                    if (isHtml) {
+                        const decoder = new TextDecoder('utf-8');
+                        const htmlStr = decoder.decode(data);
+                        readData = extractMainHtmlTable(htmlStr);
+                    }
+
+                    // For HTML files, raw: true so SheetJS doesn't misclassify SCNOs/IDs as dates
+                    // For binary XLSX/XLS, cellDates: true converts Excel date serial numbers to Date objects
                     // cellNF: true preserves number formatting strings (e.g. #,##0.00, dd-mm-yyyy)
-                    const workbook = XLSX.read(data, { 
-                        type: 'array', 
+                    const workbook = XLSX.read(readData, { 
+                        type: isHtml ? 'string' : 'array', 
                         cellDates: !isHtml,
                         cellNF: true,
                         raw: isHtml 
@@ -568,41 +825,13 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
                         const rawRows = XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: "" });
                         if (!rawRows || rawRows.length === 0) return;
 
-                        // 2. Locate the real header row (skips top captions, titles, empty rows)
-                        let headerRowIdx = 0;
-                        let maxCols = 0;
+                        // 2. Automatically detect table headers (including multi-level headers) and data start row
+                        const tableInfo = detectTableHeadersAndData(sheet, rawRows);
+                        if (!tableInfo) return;
 
-                        for (let r = 0; r < Math.min(rawRows.length, 25); r++) {
-                            const row = rawRows[r];
-                            if (!Array.isArray(row)) continue;
-                            const filled = row.filter(c => c !== null && c !== undefined && String(c).trim() !== "").length;
-                            if (filled > maxCols && filled >= 2) {
-                                maxCols = filled;
-                                headerRowIdx = r;
-                            }
-                        }
-
-                        // Build clean, unique column headers
-                        const headerRow = rawRows[headerRowIdx] || [];
-                        const headers = [];
-                        const seenHeaders = {};
-
-                        for (let c = 0; c < headerRow.length; c++) {
-                            let h = String(headerRow[c] || "")
-                                .replace(/<[^>]+>/g, ' ')
-                                .replace(/[\r\n\t]+/g, ' ')
-                                .replace(/\s+/g, ' ')
-                                .trim();
-
-                            if (!h) h = `Column_${c + 1}`;
-                            if (seenHeaders[h]) {
-                                seenHeaders[h]++;
-                                h = `${h}_${seenHeaders[h]}`;
-                            } else {
-                                seenHeaders[h] = 1;
-                            }
-                            headers.push(h);
-                        }
+                        const headers = tableInfo.headers;
+                        const headerEndRow = tableInfo.headerEndRow;
+                        const firstDataRow = tableInfo.firstDataRow;
 
                         // Preserve column-level number/date formats from source sheet
                         if (sheet && sheet['!ref']) {
@@ -610,7 +839,7 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
                             for (let c = 0; c < headers.length; c++) {
                                 const h = headers[c];
                                 if (!globalColumnFormats[h]) {
-                                    for (let r = headerRowIdx + 1; r <= Math.min(range.e.r, headerRowIdx + 50); r++) {
+                                    for (let r = headerEndRow + 1; r <= Math.min(range.e.r, headerEndRow + 50); r++) {
                                         const cellAddr = XLSX.utils.encode_cell({ r: r, c: c });
                                         const cellObj = sheet[cellAddr];
                                         if (cellObj && cellObj.z && cellObj.z !== 'General') {
@@ -623,7 +852,8 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
                         }
 
                         // 3. Convert data rows into objects - PRESERVE ORIGINAL DATA TYPE FOR EACH CELL
-                        for (let r = headerRowIdx + 1; r < rawRows.length; r++) {
+                        // Crucial: Data type is preserved strictly based on cell content, completely independent of header names!
+                        for (let r = firstDataRow; r < rawRows.length; r++) {
                             const row = rawRows[r];
                             if (!row || row.length === 0) continue;
 
@@ -634,10 +864,9 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
                                 let val = row[c];
 
                                 if (val instanceof Date) {
-                                    // Original cell is a Date -> preserve as Date!
-                                    // Normalize to UTC Date so Excel doesn't shift the date by -1 day due to timezone
+                                    // Original cell is a Date -> preserve as Date (aligned to local date)
                                     if (!isNaN(val.getTime())) {
-                                        val = new Date(Date.UTC(val.getUTCFullYear(), val.getUTCMonth(), val.getUTCDate(), val.getUTCHours(), val.getUTCMinutes(), val.getUTCSeconds()));
+                                        val = new Date(Date.UTC(val.getFullYear(), val.getMonth(), val.getDate()));
                                     }
                                 } else if (typeof val === 'number') {
                                     // Original cell is a Number -> preserve as Number! (NEVER convert to String!)
@@ -646,10 +875,11 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
                                     }
                                 } else if (typeof val === 'string') {
                                     val = val.trim();
-                                    // For HTML tables (where all cells are strings by default):
+                                    // For HTML tables (where all cells are strings by default in DOM):
                                     if (isHtml && val !== '') {
-                                        // Convert clean numbers to Number, avoiding codes with hyphens or IDs with leading zeros
-                                        if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(val)) {
+                                        // Do not convert values with leading zeros (e.g. "0123" or SCNOs like "04122-00001")
+                                        const isLeadingZeroNumber = /^0\d+$/.test(val);
+                                        if (!isLeadingZeroNumber && /^-?(?:\d+(?:\.\d+)?|\.\d+)$/.test(val)) {
                                             const num = parseFloat(val);
                                             if (!isNaN(num) && isFinite(num)) {
                                                 val = num;
